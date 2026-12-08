@@ -252,8 +252,12 @@ class Bot:
                 log.warning('Polling issue: %s',type(e).__name__); await asyncio.sleep(5)
 
 async def main():
-    for key in ('BOT_TOKEN','OWNER_ID','TG_API_ID','TG_API_HASH','TG_SESSION'):
-        if not os.getenv(key): raise SystemExit('Missing required variable: '+key)
+    missing=[key for key in ('BOT_TOKEN','OWNER_ID','TG_API_ID','TG_API_HASH','TG_SESSION') if not os.getenv(key)]
+    if missing:
+        for folder in ('music','photos'): (ROOT/folder).mkdir(parents=True,exist_ok=True)
+        DB(ROOT/'catalog.sqlite3').c.close()
+        log.warning('Setup mode: missing required variables: %s. Configure Railway variables to activate Telegram.', ', '.join(missing))
+        while True: await asyncio.sleep(3600)
     if not 5<=DURATION<=30: raise SystemExit('STORY_SECONDS must be 5–30')
     for folder in ('music','photos'): (ROOT/folder).mkdir(parents=True,exist_ok=True)
     db=DB(ROOT/'catalog.sqlite3')

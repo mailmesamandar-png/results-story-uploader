@@ -272,6 +272,10 @@ async def main():
     if not 5<=DURATION<=30: raise SystemExit('STORY_SECONDS must be 5–30')
     for folder in ('music','photos'): (ROOT/folder).mkdir(parents=True,exist_ok=True)
     db=DB(ROOT/'catalog.sqlite3')
+    channel=os.getenv('DEFAULT_CHANNEL_ID','').strip()
+    if channel and not db.get('channel'):
+        if not re.fullmatch(r'-100\d+',channel): raise SystemExit('Invalid DEFAULT_CHANNEL_ID')
+        db.set('channel',channel)
     missing=[key for key in ('BOT_TOKEN','OWNER_ID') if not os.getenv(key)]
     if missing:
         log.warning('Setup mode: missing required variables: %s', ', '.join(missing))

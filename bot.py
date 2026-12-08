@@ -97,6 +97,7 @@ class Bot:
                 result.append((utils.get_peer_id(e),d.name))
         return result
     async def choose_channel(self):
+        if self.tg is None: return await self.say('Publishing account not connected yet. Use /channel @channel_username or /channel -100... to save your destination. The bot must be a member to verify it.')
         if self.db.active(): return await self.say('Finish or cancel the current story before changing channels.')
         channels=await self.channels()
         if not channels: return await self.say('No eligible channels. Make the connected Telegram account an admin with Post Stories permission.')
@@ -149,6 +150,9 @@ class Bot:
         if not track: return await self.say('Track no longer exists.')
         self.db.exec("UPDATE jobs SET state='publishing',music_id=?,error=NULL WHERE id=?",(mid,jid))
         try:
+            if self.tg is None:
+                self.db.exec("UPDATE jobs SET state='failed',error='Publishing account not connected' WHERE id=?",(jid,))
+                return await self.say('Photo, caption and music saved. Channel publishing is not authorized yet. After the Telegram publishing account is connected, use /retry.')
             await self.say('Publishing this story with: '+track['name'])
             # Refresh dialogs after restart so channel access hashes are cached.
             await self.channels()
@@ -174,6 +178,7 @@ class Bot:
         await self.api('answerCallbackQuery',callback_query_id=c['id'])
         data=c.get('data','').split(':'); kind=data[0]; job=self.db.active()
         if kind=='ch':
+            if self.tg is None: return await self.say('Publishing account not connected.')
             if job: return await self.say('Finish current story first.')
             cid=int(data[1]); allowed=dict(await self.channels())
             if cid not in allowed: return await self.say('Channel not eligible.')
@@ -195,17 +200,27 @@ class Bot:
     async def message(self,m):
         if m.get('from',{}).get('id')!=self.owner or m['chat']['type']!='private': return
         text=(m.get('text') or '').strip(); job=self.db.active()
+        if not self.db.get('contact') and m.get('from',{}).get('username'): self.db.set('contact',m['from']['username'])
         if text.startswith('/'):
             cmd,_,arg=text.partition(' '); cmd=cmd.split('@')[0].lower(); arg=arg.strip()
             if cmd in ('/start','/help'):
                 return await self.say('Results Story Uploader\nSend one photo, caption and choose a track. Send audio anytime to add music.\n/channel — choose channel\n/contact @username — VIP contact\n/music — catalog\n/status — current story\n/cancel — cancel draft\n/retry — retry unconfirmed publication')
-            if cmd=='/channel': return await self.choose_channel()
+            if cmd=='/channel':
+                if self.tg is not None or not arg: return await self.choose_channel()
+                if job: return await self.say('Finish current story first.')
+                if not (arg.startswith('@') or re.fullmatch(r'-100\d+',arg)): return await self.say('Use /channel @channel_username or /channel -100...')
+                chat=await self.api('getChat',chat_id=int(arg) if arg.startswith('-100') else arg)
+                if chat.get('type')!='channel': return await self.say('Destination must be a channel.')
+                self.db.set('channel',chat['id']); return await self.say('Destination saved: '+chat.get('title',str(chat['id']))+' (publishing authorization pending).')
             if cmd=='/contact':
                 if job: return await self.say('Finish current story before changing contact.')
                 name=arg.removeprefix('@')
                 if not CONTACT_RE.fullmatch(name): return await self.say('Use /contact @your_personal_username')
-                entity=await self.tg.get_entity(name)
-                if not isinstance(entity,types.User) or entity.bot: return await self.say('That username must belong to a personal Telegram account.')
+                if self.tg is None:
+                    if name.lower()!=m.get('from',{}).get('username','').lower(): return await self.say('While setup is pending, use your own Telegram username.')
+                else:
+                    entity=await self.tg.get_entity(name)
+                    if not isinstance(entity,types.User) or entity.bot: return await self.say('That username must belong to a personal Telegram account.')
                 self.db.set('contact',name); return await self.say('VIP contact saved: https://t.me/'+name)
             if cmd=='/music': return await self.music_menu(job['id'] if job and job['state']=='music' else None)
             if cmd=='/status': return await self.say('Current story: '+(job['state'] if job else 'none')+'\nChannel: '+str(self.db.get('channel','not selected'))+'\nContact: '+str(self.db.get('contact','not set')))
@@ -235,6 +250,8 @@ class Bot:
     async def loop(self):
         self.db.exec("UPDATE jobs SET state='failed',error='Interrupted during publishing; verify channel before retry.' WHERE state='publishing'")
         await self.api('deleteWebhook',drop_pending_updates=False)
+        me=await self.api('getMe')
+        log.info('Telegram bot polling active: @%s; channel publishing: %s',me.get('username'), 'connected' if self.tg else 'authorization pending')
         offset=int(self.db.get('offset','0'))
         while True:
             try:
@@ -252,29 +269,36 @@ class Bot:
                 log.warning('Polling issue: %s',type(e).__name__); await asyncio.sleep(5)
 
 async def main():
-    missing=[key for key in ('BOT_TOKEN','OWNER_ID','TG_API_ID','TG_API_HASH','TG_SESSION') if not os.getenv(key)]
-    if missing:
-        for folder in ('music','photos'): (ROOT/folder).mkdir(parents=True,exist_ok=True)
-        DB(ROOT/'catalog.sqlite3').c.close()
-        log.warning('Setup mode: missing required variables: %s. Configure Railway variables to activate Telegram.', ', '.join(missing))
-        while True: await asyncio.sleep(3600)
     if not 5<=DURATION<=30: raise SystemExit('STORY_SECONDS must be 5–30')
     for folder in ('music','photos'): (ROOT/folder).mkdir(parents=True,exist_ok=True)
     db=DB(ROOT/'catalog.sqlite3')
+    missing=[key for key in ('BOT_TOKEN','OWNER_ID') if not os.getenv(key)]
+    if missing:
+        log.warning('Setup mode: missing required variables: %s', ', '.join(missing))
+        while True: await asyncio.sleep(3600)
     name=os.getenv('CONTACT_USERNAME','').removeprefix('@')
     if name and not CONTACT_RE.fullmatch(name): raise SystemExit('Invalid CONTACT_USERNAME')
-    tg=TelegramClient(StringSession(os.environ['TG_SESSION']),int(os.environ['TG_API_ID']),os.environ['TG_API_HASH'])
-    await tg.connect()
+    tg=None
+    if all(os.getenv(key) for key in ('TG_API_ID','TG_API_HASH','TG_SESSION')):
+        try:
+            tg=TelegramClient(StringSession(os.environ['TG_SESSION']),int(os.environ['TG_API_ID']),os.environ['TG_API_HASH'])
+            await tg.connect()
+            if not await tg.is_user_authorized() or (await tg.get_me()).bot: raise RuntimeError('Invalid personal user session')
+            if name and not db.get('contact'):
+                target=await tg.get_entity(name)
+                if not isinstance(target,types.User) or target.bot: raise RuntimeError('Invalid contact username')
+                db.set('contact',name)
+        except Exception as e:
+            log.warning('Publishing account unavailable: %s',type(e).__name__)
+            if tg: await tg.disconnect()
+            tg=None
+    else:
+        log.warning('Channel publishing authorization pending. Chat and music catalog are available.')
     try:
-        if not await tg.is_user_authorized(): raise SystemExit('Telegram user session expired or invalid; generate it locally again.')
-        if (await tg.get_me()).bot: raise SystemExit('TG_SESSION must be a personal user session.')
-        if name and not db.get('contact'):
-            target=await tg.get_entity(name)
-            if not isinstance(target,types.User) or target.bot: raise SystemExit('CONTACT_USERNAME must belong to a personal user.')
-            db.set('contact',name)
         async with aiohttp.ClientSession() as http:
             bot=Bot(http,tg,db,os.environ['BOT_TOKEN'],int(os.environ['OWNER_ID']))
             await bot.loop()
-    finally: await tg.disconnect()
+    finally:
+        if tg: await tg.disconnect()
 
 if __name__=='__main__': asyncio.run(main())
